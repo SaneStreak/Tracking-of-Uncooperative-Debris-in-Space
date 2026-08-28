@@ -6,3 +6,6 @@ data/
 *.jpg
 *.obj
 *.stl
+
+# Locally installed Blender Python dependencies
+dataset_generator/packages/
