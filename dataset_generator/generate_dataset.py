@@ -38,8 +38,8 @@ for old_img in glob.glob(os.path.join(IMAGES_DIR, "*.png")):
 TARGET_MODEL_NAME = "Satellite.obj"
 MODEL_PATH = os.path.join(ASSETS_MODELS, TARGET_MODEL_NAME)
 
-TOTAL_SAMPLES = 20  # Increase to 100-200 for full dataset generation[cite: 8, 9]
-STEREO_BASELINE = 2.0  # 2.0m stereo baseline[cite: 6, 8]
+TOTAL_SAMPLES = 200
+STEREO_BASELINE = 2.0  # 2.0m stereo baseline for depth triangulation[cite: 2]
 
 # ==========================================
 # 2. SCENE RESET & OPTIX GPU SETUP
@@ -59,7 +59,7 @@ except Exception:
     pass
 
 scene.cycles.samples = 32
-scene.render.resolution_x = 1024  # Standard 1024x1024 resolution[cite: 6, 8]
+scene.render.resolution_x = 1024
 scene.render.resolution_y = 1024
 scene.render.image_settings.compression = 15
 
@@ -146,24 +146,32 @@ for obj in target_objects:
             links.new(tex_node.outputs['Color'], bsdf.inputs['Base Color'])
 
 # ==========================================
-# 5. LIGHTING & EARTH BACKGROUND
+# 5. LIGHTING & 2-LAYER REALISTIC LEO EARTH
 # ==========================================
 sun_data = bpy.data.lights.new(name="SunLight", type='SUN')
 sun_data.energy = 8.5
 sun_obj = bpy.data.objects.new(name="SunLight", object_data=sun_data)
 bpy.context.collection.objects.link(sun_obj)
 
-earth_obj = None
+earth_root = None
+earth_surface_obj = None
+earth_atmo_obj = None
+
 if os.path.exists(EARTH_TEX_PATH):
-    bpy.ops.mesh.primitive_uv_sphere_add(
-        segments=128, ring_count=64, radius=800.0, location=(0, 1500.0, -400.0)
-    )
-    earth_obj = bpy.context.active_object
-    earth_obj.name = "Earth_Sphere"
-    for poly in earth_obj.data.polygons:
+    earth_root = bpy.data.objects.new("Earth_System_Root", None)
+    # Position earth so horizon stretches across lower-to-mid FOV[cite: 2, 6]
+    earth_root.location = (0, 1100.0, -2550.0)
+    bpy.context.collection.objects.link(earth_root)
+
+    # 1. Inner Surface Sphere (R = 2400m)
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=128, ring_count=64, radius=2400.0, location=(0, 0, 0))
+    earth_surface_obj = bpy.context.active_object
+    earth_surface_obj.name = "Earth_Surface"
+    earth_surface_obj.parent = earth_root
+    for poly in earth_surface_obj.data.polygons:
         poly.use_smooth = True
 
-    earth_mat = bpy.data.materials.new(name="Mat_Earth_Smooth")
+    earth_mat = bpy.data.materials.new(name="Mat_Earth_Surface")
     earth_mat.use_nodes = True
     e_nodes = earth_mat.node_tree.nodes
     e_links = earth_mat.node_tree.links
@@ -177,12 +185,49 @@ if os.path.exists(EARTH_TEX_PATH):
     node_tex.image = bpy.data.images.load(EARTH_TEX_PATH)
     e_links.new(node_tex_coord.outputs['UV'], node_tex.inputs['Vector'])
     e_links.new(node_tex.outputs['Color'], node_bsdf.inputs['Base Color'])
-
-    node_bsdf.inputs['Roughness'].default_value = 0.95
+    node_bsdf.inputs['Roughness'].default_value = 0.9
     node_bsdf.inputs['Metallic'].default_value = 0.0
-
     e_links.new(node_bsdf.outputs['BSDF'], node_out.inputs['Surface'])
-    earth_obj.data.materials.append(earth_mat)
+    earth_surface_obj.data.materials.append(earth_mat)
+
+    # 2. Outer Atmospheric Rayleigh Shell (R = 2420m)[cite: 2, 13]
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=128, ring_count=64, radius=2420.0, location=(0, 0, 0))
+    earth_atmo_obj = bpy.context.active_object
+    earth_atmo_obj.name = "Earth_Atmosphere_Shell"
+    earth_atmo_obj.parent = earth_root
+    for poly in earth_atmo_obj.data.polygons:
+        poly.use_smooth = True
+
+    atmo_mat = bpy.data.materials.new(name="Mat_Earth_Atmosphere_Rayleigh")
+    atmo_mat.use_nodes = True
+    a_nodes = atmo_mat.node_tree.nodes
+    a_links = atmo_mat.node_tree.links
+    a_nodes.clear()
+
+    a_out = a_nodes.new(type='ShaderNodeOutputMaterial')
+    a_transparent = a_nodes.new(type='ShaderNodeBsdfTransparent')
+    a_emission = a_nodes.new(type='ShaderNodeEmission')
+    a_mix = a_nodes.new(type='ShaderNodeMixShader')
+    a_fresnel = a_nodes.new(type='ShaderNodeLayerWeight')
+    a_color_ramp = a_nodes.new(type='ShaderNodeValToRGB')
+
+    # Rayleigh Scattering Cyan-Blue Hue[cite: 2, 13]
+    a_emission.inputs['Color'].default_value = (0.22, 0.65, 1.0, 1.0)
+    a_emission.inputs['Strength'].default_value = 4.0
+    a_fresnel.inputs['Blend'].default_value = 0.08
+
+    # Soft falloff at horizon edge[cite: 2]
+    a_color_ramp.color_ramp.elements[0].position = 0.15
+    a_color_ramp.color_ramp.elements[0].color = (0, 0, 0, 1)
+    a_color_ramp.color_ramp.elements[1].position = 0.95
+    a_color_ramp.color_ramp.elements[1].color = (1, 1, 1, 1)
+
+    a_links.new(a_fresnel.outputs['Facing'], a_color_ramp.inputs['Fac'])
+    a_links.new(a_color_ramp.outputs['Color'], a_mix.inputs['Fac'])
+    a_links.new(a_transparent.outputs['BSDF'], a_mix.inputs[1])
+    a_links.new(a_emission.outputs['Emission'], a_mix.inputs[2])
+    a_links.new(a_mix.outputs['Shader'], a_out.inputs['Surface'])
+    earth_atmo_obj.data.materials.append(atmo_mat)
 
 # ==========================================
 # 6. STEREO CAMERAS
@@ -194,6 +239,8 @@ cam_r = bpy.data.objects.new("Cam_Right", cam_r_data)
 
 cam_l_data.lens = 35
 cam_r_data.lens = 35
+cam_l_data.clip_end = 10000.0
+cam_r_data.clip_end = 10000.0
 
 bpy.context.collection.objects.link(cam_l)
 bpy.context.collection.objects.link(cam_r)
@@ -206,18 +253,14 @@ def apply_sensor_solar_bloom(image: np.ndarray, sun_source_pos: mathutils.Vector
         return image
 
     h, w, _ = image.shape
-
-    # Exact projection from 3D world space into 2D camera viewport plane
     co_2d = world_to_camera_view(bpy.context.scene, cam_obj, sun_source_pos)
 
-    # Behind camera check
     if co_2d.z <= 0.0:
         return image
 
     sx = co_2d.x * w
     sy = (1.0 - co_2d.y) * h
 
-    # Off-screen margin check (allows edge bloom to bleed into frame)[cite: 6]
     margin_w = w * 0.4
     margin_h = h * 0.4
     if not (-margin_w <= sx <= w + margin_w and -margin_h <= sy <= h + margin_h):
@@ -233,7 +276,6 @@ def apply_sensor_solar_bloom(image: np.ndarray, sun_source_pos: mathutils.Vector
     dist = np.sqrt((xx - sx) ** 2 + (yy - sy) ** 2)
     theta = np.arctan2(yy - sy, xx - sx)
 
-    # Multi-scale Gaussian core bloom
     core_sigma = w * 0.035
     mid_sigma = w * 0.12
     outer_sigma = w * 0.32
@@ -247,7 +289,6 @@ def apply_sensor_solar_bloom(image: np.ndarray, sun_source_pos: mathutils.Vector
         + outer[..., None] * np.array([240, 180, 140], dtype=np.float32) * 0.25
     )
 
-    # Aperture diffraction spikes
     n_rays = rng.choice([6, 8, 8, 10, 12])
     phase = rng.uniform(0, 2 * math.pi)
     base_length = w * 0.95
@@ -269,7 +310,6 @@ def apply_sensor_solar_bloom(image: np.ndarray, sun_source_pos: mathutils.Vector
     flare_layer += rays_total[..., None] * np.array([255, 245, 235], dtype=np.float32) * 0.85
     img_f += flare_layer * (0.85 * intensity)
 
-    # Anamorphic lens ghost chain along optical center axis
     cx, cy = w / 2.0, h / 2.0
     dx, dy = cx - sx, cy - sy
     ghost_palette = [
@@ -303,14 +343,13 @@ with open(CSV_PATH, mode='w', newline='') as f:
     ])
 
     for frame_id in range(TOTAL_SAMPLES):
-        # 1. 3D Monte Carlo Tumbling Rotation[cite: 4, 6]
+        # 1. 3D Tumbling Rotation[cite: 2]
         root_target.rotation_euler = (
             math.radians(random.uniform(0, 360)),
             math.radians(random.uniform(0, 360)),
             math.radians(random.uniform(0, 360))
         )
 
-        # 2. Monte Carlo Stand-off Distance and Camera Rig Positioning
         dist = random.uniform(6.0, 16.0)
         pan_x = random.uniform(-0.3, 0.3)
         pan_y = random.uniform(-0.3, 0.3)
@@ -320,29 +359,30 @@ with open(CSV_PATH, mode='w', newline='') as f:
         cam_l.rotation_euler = (math.radians(90), 0, 0)
         cam_r.rotation_euler = (math.radians(90), 0, 0)
 
-        # 3. Full 4-pi Spherical Monte Carlo Solar Vector Sampling
+        # 2. Monte Carlo 4-pi Celestial Sun Position[cite: 2]
         phi = math.radians(random.uniform(0, 360))
         theta = math.radians(random.uniform(15, 165))
 
         sun_source_pos = mathutils.Vector((
-            math.sin(theta) * math.cos(phi) * 2000.0,
-            math.sin(theta) * math.sin(phi) * 2000.0,
-            math.cos(theta) * 2000.0
+            math.sin(theta) * math.cos(phi) * 4000.0,
+            math.sin(theta) * math.sin(phi) * 4000.0,
+            math.cos(theta) * 4000.0
         ))
 
-        # Aim the directional Sun light lamp directly at the satellite origin
         light_ray_dir = -sun_source_pos.normalized()
         rot_quat = light_ray_dir.to_track_quat('-Z', 'Y')
         sun_obj.rotation_euler = rot_quat.to_euler()
 
-        has_earth = (frame_id % 2 == 0) and (earth_obj is not None)
-        if earth_obj:
-            earth_obj.hide_render = not has_earth
+        # 3. Earth Rotation & Visibility (50/50 Nadir vs Deep Space)[cite: 2, 4]
+        has_earth = (frame_id % 2 == 0) and (earth_root is not None)
+        if earth_root:
+            earth_surface_obj.hide_render = not has_earth
+            earth_atmo_obj.hide_render = not has_earth
             if has_earth:
-                earth_obj.rotation_euler = (
+                earth_root.rotation_euler = (
+                    math.radians(random.uniform(-20, 20)),
                     math.radians(random.uniform(0, 360)),
-                    math.radians(random.uniform(0, 360)),
-                    math.radians(random.uniform(0, 360))
+                    math.radians(random.uniform(-15, 15))
                 )
 
         bpy.context.view_layer.update()
@@ -356,7 +396,7 @@ with open(CSV_PATH, mode='w', newline='') as f:
 
             bpy.ops.render.render(write_still=True)
 
-            # Raycast occlusion check: check if satellite body blocks line of sight to Sun source[cite: 6]
+            # Raycast occlusion check (only target body blocks the sun)[cite: 2]
             depsgraph = bpy.context.evaluated_depsgraph_get()
             ray_origin = cam_obj.matrix_world.translation
             ray_dir = (sun_source_pos - ray_origin).normalized()
@@ -386,4 +426,4 @@ with open(CSV_PATH, mode='w', newline='') as f:
                 sun_source_pos.x, sun_source_pos.y, sun_source_pos.z
             ])
 
-print(f"Generated {TOTAL_SAMPLES} pairs with unbiased randomized orbital lighting to {OUTPUT_DIR}")
+print(f"Generated {TOTAL_SAMPLES} pairs with realistic LEO horizon & atmosphere to {OUTPUT_DIR}")

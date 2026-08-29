@@ -1,11 +1,33 @@
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
-.vscode/
-data/
-*.png
-*.jpg
-*.obj
-*.stl
+*$py.class
+*.so
 
-# Locally installed Blender Python dependencies
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+space_perception/
+
+# IDE & Editor Settings
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Large Binary & Generated Dataset Files
+data/
 dataset_generator/packages/
+*.pth
+*.pt
+*.onnx
+*.engine
+
+# Render & Cache Artifacts
+*.blend1
+*.blend2
+*.log
+.DS_Store
