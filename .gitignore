@@ -4,7 +4,7 @@ __pycache__/
 *$py.class
 *.so
 
-# Environments
+# Virtual Environments
 .env
 .venv
 env/
@@ -12,21 +12,25 @@ venv/
 ENV/
 space_perception/
 
-# IDE & Editor Settings
+# IDE & Editor Configurations
 .vscode/
 .idea/
 *.swp
 *.swo
 
-# Large Binary & Generated Dataset Files
+# Large Generated Dataset Storage
 data/
+
+# Local Blender Python Dependencies
 dataset_generator/packages/
+
+# Model Weights & Compiled Artifacts
 *.pth
 *.pt
 *.onnx
 *.engine
 
-# Render & Cache Artifacts
+# Blender Auto-Saves & Logs
 *.blend1
 *.blend2
 *.log
