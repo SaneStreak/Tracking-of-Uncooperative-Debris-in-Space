@@ -20,7 +20,8 @@ space_perception/
 
 # Large Generated Dataset Storage
 data/
-
+output/
+tmp/
 # Local Blender Python Dependencies
 dataset_generator/packages/
 
