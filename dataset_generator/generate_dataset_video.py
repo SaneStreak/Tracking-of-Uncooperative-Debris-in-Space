@@ -10,6 +10,8 @@ import os
 
 import random
 import shutil
+import subprocess
+import sys
 import tempfile
 
 from mathutils import Vector, Quaternion
@@ -36,9 +38,79 @@ HDRI_PATH = os.path.join(PROJECT_ROOT, "assets", "textures", "HDR_galactic_plane
 STARFIELD_RADIUS_M = 10_000_000.0  # Must be inside camera clip_end (20,000,000 m)
 RANDOMIZE_STARFIELD_EACH_RUN = True
 
+# With no SPACE_DATASET_SCENE_MODE set, this script launches one Blender
+# background process per mode and runs all four presets sequentially.
+SCENE_MODE_ENV = os.environ.get("SPACE_DATASET_SCENE_MODE")
+RUN_ALL_SCENE_MODES = SCENE_MODE_ENV is None
+SCENE_MODE = int(SCENE_MODE_ENV) if SCENE_MODE_ENV is not None else 1
+IS_BATCH_MODE_RUN = os.environ.get("SPACE_DATASET_BATCH_RUN") == "1"
+PREVIEW_ONLY = os.environ.get("SPACE_DATASET_PREVIEW_ONLY") == "1"
+MODE_OUTPUT_FOLDERS = {
+    1: "orbital_synthetic_v2",
+    2: "orbital_synthetic_v2_mode2_earth_background",
+    3: "orbital_synthetic_v2_mode3_sun_background",
+    4: "orbital_synthetic_v2_mode4_earth_background_side_lit",
+}
+if SCENE_MODE not in MODE_OUTPUT_FOLDERS:
+    raise ValueError(f"SCENE_MODE must be one of {tuple(MODE_OUTPUT_FOLDERS)}")
+
+if RUN_ALL_SCENE_MODES:
+    batch_root = os.path.join(PROJECT_ROOT, "data", "orbital_synthetic_v2_all_modes")
+    log_dir = os.path.join(batch_root, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    failures = []
+    blender_executable = bpy.app.binary_path
+
+    print("Starting all four scene modes sequentially in background Blender processes.", flush=True)
+    print(f"Batch output root: {batch_root}", flush=True)
+    for mode in MODE_OUTPUT_FOLDERS:
+        child_env = os.environ.copy()
+        child_env["SPACE_DATASET_SCENE_MODE"] = str(mode)
+        child_env["SPACE_DATASET_BATCH_RUN"] = "1"
+        log_path = os.path.join(log_dir, f"scene_mode_{mode}.log")
+        command = [
+            blender_executable,
+            "--background",
+            "--python-exit-code", "1",
+            "--python", os.path.abspath(__file__),
+        ]
+        print(f"Mode {mode}/4 starting. Log: {log_path}", flush=True)
+        with open(log_path, "w", encoding="utf-8") as log_file:
+            result = subprocess.run(
+                command,
+                cwd=PROJECT_ROOT,
+                env=child_env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+        if result.returncode != 0:
+            failures.append((mode, result.returncode, log_path))
+            print(f"Mode {mode} failed with exit code {result.returncode}; continuing to the next mode.", flush=True)
+        else:
+            print(f"Mode {mode}/4 complete.", flush=True)
+
+    if failures:
+        print("One or more scene modes failed:", flush=True)
+        for mode, returncode, log_path in failures:
+            print(f"  mode {mode}: exit {returncode}; see {log_path}", flush=True)
+        sys.exit(1)
+    print(f"All four scene modes completed. Outputs and logs are under: {batch_root}", flush=True)
+    sys.exit(0)
+
 EARTH_BLEND_PATH = r"C:\Users\sanch\Documents\earth.blend"
 
-OUTPUT_DIR = os.path.join(PROJECT_ROOT, "data", "orbital_synthetic_v2")
+if PREVIEW_ONLY:
+    OUTPUT_DIR = os.path.join(PROJECT_ROOT, "data", "lighting_preview")
+elif IS_BATCH_MODE_RUN:
+    OUTPUT_DIR = os.path.join(
+        PROJECT_ROOT,
+        "data",
+        "orbital_synthetic_v2_all_modes",
+        f"scene_mode_{SCENE_MODE}_{MODE_OUTPUT_FOLDERS[SCENE_MODE]}",
+    )
+else:
+    OUTPUT_DIR = os.path.join(PROJECT_ROOT, "data", MODE_OUTPUT_FOLDERS[SCENE_MODE])
 
 IMAGES_DIR = os.path.join(OUTPUT_DIR, "images")  # temporary render frames only
 
@@ -46,7 +118,7 @@ VIDEOS_DIR = os.path.join(OUTPUT_DIR, "videos")
 
 VIDEO_TMP_DIR = os.path.join(OUTPUT_DIR, "_video_tmp")
 
-CSV_PATH = os.path.join(OUTPUT_DIR, "dataset_labels.csv")
+CSV_PATH = os.devnull if PREVIEW_ONLY else os.path.join(OUTPUT_DIR, "dataset_labels.csv")
 
 os.makedirs(IMAGES_DIR, exist_ok=True)
 os.makedirs(VIDEOS_DIR, exist_ok=True)
@@ -74,19 +146,24 @@ TUMBLE_SAMPLES_PER_RANGE = VIDEO_FRAME_COUNT
 
 TUMBLE_DT_S = 1.0 / VIDEO_FPS
 
-# Probe approach profile: 5 m/s until 50 m, then linearly
-# decelerate to 1 m/s at 5 m.
+# Checkpoints are generated in close-to-far order so the first outputs are
+# the close-range cases. This changes ONLY generation order.
+# Each individual video still follows the original approach trajectory:
+# the probe moves toward the target during the clip.
+# 5 m/s at long range, slowing to 1 m/s near 5 m.
 APPROACH_SPEED_FAR_M_S = 5.0
-APPROACH_SLOWDOWN_RANGE_M = 50.0
+APPROACH_SPEED_SLOWDOWN_RANGE_M = 50.0
 APPROACH_SPEED_NEAR_M_S = 1.0
 
-# Wide-angle feed is generated at every checkpoint so the full scene context
-# (Earth horizon + target location) remains visible at all ranges.
-WIDE_VIDEO_MAX_RANGE_M = 500.0
+# Generation order only; this does NOT change the direction of motion
+# within each video.
+DISTANCES_M = [5.0, 50.0, 500.0, 2000.0]
 
-SOLAR_ASPECTS_DEG = [0.0] if RUN_MODE == "TEST" else [0.0, 90.0, 180.0]
+if PREVIEW_ONLY:
+    DISTANCES_M = [50.0]
 
-DISTANCES_M = [2000.0, 1500.0, 1000.0, 500.0, 200.0, 50.0, 5.0]
+# Every selected checkpoint gets a video from each optic, including wide.
+WIDE_VIDEO_MAX_RANGE_M = max(DISTANCES_M)
 
 
 
@@ -128,9 +205,18 @@ OPTICS = {
 
     "wide": {"lens_mm": 35.0, "fstop": 5.6},
 
-    "tele": {"lens_mm": 1300.0, "fstop": 8.0},
+    # Publicly documented space-grade narrow optic reference configuration.
+    "tele550": {"lens_mm": 550.0, "fstop": 6.0},
+
+    # Extreme experimental configuration retained from the previous pass.
+    "tele1300": {"lens_mm": 1300.0, "fstop": 8.0},
 
 }
+
+if PREVIEW_ONLY:
+    OPTICS = {"tele550": OPTICS["tele550"]}
+    VIDEO_FRAME_COUNT = 1
+    TUMBLE_SAMPLES_PER_RANGE = 1
 
 STEREO_BASELINE_M = 0.10
 
@@ -160,8 +246,7 @@ TUMBLE_RATE_MAX_DEG_S = 15.0
 
 # Future extensions (not enabled in this pass):
 # - randomize probe/target orbital geometry around Earth
-# - physical exposure / shutter / gain model
-# - sensor shot/read/dark noise
+# - physical exposure / shutter / gain model (current noise model is simplified)
 
 
 
@@ -178,6 +263,37 @@ TARGET_ALTITUDE_M = 550_000.0
 EARTH_CENTER_DISTANCE_M = EARTH_RADIUS_M + TARGET_ALTITUDE_M
 
 EARTH_OFF_AXIS_DEG = 68.0
+
+# One selected scene preset controls Earth placement and Sun direction.
+# Sun aspect 0 means Sun on the camera side; 180 means behind the target.
+SCENE_MODES = {
+    1: {
+        "name": "full_illumination",
+        "description": "Current setup: Sun on camera side, Earth at the limb",
+        "earth_off_axis_deg": EARTH_OFF_AXIS_DEG,
+        "sun_aspect_deg": 0.0,
+    },
+    2: {
+        "name": "earth_background",
+        "description": "Earth centered behind target, Sun on camera side",
+        "earth_off_axis_deg": 0.0,
+        "sun_aspect_deg": 0.0,
+    },
+    3: {
+        "name": "sun_background",
+        "description": "Sun behind target, Earth at the limb",
+        "earth_off_axis_deg": EARTH_OFF_AXIS_DEG,
+        "sun_aspect_deg": 180.0,
+    },
+    4: {
+        "name": "earth_background_side_lit",
+        "description": "Earth centered behind target, Sun at the side",
+        "earth_off_axis_deg": 0.0,
+        "sun_aspect_deg": 90.0,
+    },
+}
+MODE_CONFIG = SCENE_MODES[SCENE_MODE]
+SOLAR_ASPECTS_DEG = [MODE_CONFIG["sun_aspect_deg"]]
 
 
 
@@ -209,7 +325,24 @@ SUN_DISC_COLOR = (1.0, 0.95, 0.85, 1.0)
 
 EXPOSURE_EV = -4.0
 
-RENDER_SAMPLES = 64
+# More samples reduce Cycles sampling flicker in glossy/specular regions.
+# Sensor noise is added separately after rendering; it is not Cycles noise.
+RENDER_SAMPLES = 192
+
+# ------------------------------------------------------------
+# Approximate spacecraft CMOS sensor model
+# ------------------------------------------------------------
+# These are simulation parameters, not claimed universal specifications.
+# They are based on the order of magnitude of published space-imaging
+# detector examples and are intentionally kept modest for the feasibility pass.
+# Disabled until the scene-to-electron gain and camera response are calibrated.
+SENSOR_NOISE_ENABLED = False
+SENSOR_FULL_WELL_E = 13_500.0
+SENSOR_READ_NOISE_E_RMS = 5.0
+SENSOR_DARK_CURRENT_E_PER_S = 0.5
+SENSOR_EXPOSURE_TIME_S = 1.0 / VIDEO_FPS
+SENSOR_BIT_DEPTH = 12
+SENSOR_NOISE_SEED_OFFSET = 10_000
 
 
 
@@ -220,6 +353,7 @@ RENDER_SAMPLES = 64
 # ============================================================
 
 rng = random.Random(RANDOM_SEED)
+attitude_rng = random.SystemRandom()
 
 
 
@@ -229,11 +363,35 @@ rng = random.Random(RANDOM_SEED)
 
 # ============================================================
 
-def random_unit_vector():
+def random_unit_vector(source_rng=attitude_rng):
+    """Sample a direction uniformly over the unit sphere."""
+    z = source_rng.uniform(-1.0, 1.0)
+    azimuth = source_rng.uniform(0.0, 2.0 * math.pi)
+    radial = math.sqrt(max(0.0, 1.0 - z * z))
+    return Vector((radial * math.cos(azimuth), radial * math.sin(azimuth), z))
 
-    v = Vector((rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0)))
 
-    return v.normalized() if v.length >= 1e-8 else Vector((1.0, 0.0, 0.0))
+def random_orientation():
+    """Sample a uniformly random 3D attitude (not just a random spin angle)."""
+    u1, u2, u3 = (attitude_rng.random() for _ in range(3))
+    x = math.sqrt(1.0 - u1) * math.sin(2.0 * math.pi * u2)
+    y = math.sqrt(1.0 - u1) * math.cos(2.0 * math.pi * u2)
+    z = math.sqrt(u1) * math.sin(2.0 * math.pi * u3)
+    w = math.sqrt(u1) * math.cos(2.0 * math.pi * u3)
+    return Quaternion((w, x, y, z))
+
+
+def sample_tumble_state():
+    """Choose one independent starting attitude and tumble state for a clip."""
+    omega_axis = random_unit_vector()
+    omega_mag_deg_s = attitude_rng.uniform(
+        TUMBLE_RATE_MIN_DEG_S,
+        TUMBLE_RATE_MAX_DEG_S,
+    )
+    omega_mag_rad_s = math.radians(omega_mag_deg_s)
+    omega_body = omega_axis * omega_mag_rad_s
+    omega_body_deg_s = tuple(math.degrees(v) for v in omega_body)
+    return omega_axis, omega_mag_rad_s, omega_body_deg_s, random_orientation()
 
 
 
@@ -258,6 +416,64 @@ def make_pbr_material(name, base_color, metallic=0.0, roughness=0.5, ior=1.45):
             bsdf.inputs["IOR"].default_value = ior
 
     return mat
+
+
+def add_subtle_microfinish(mat, roughness_min, roughness_max, scale, bump_distance):
+
+    """Add low-amplitude finish variation without changing the material class."""
+
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    bsdf = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if not bsdf:
+        return
+
+    texcoord = nodes.new(type="ShaderNodeTexCoord")
+    noise = nodes.new(type="ShaderNodeTexNoise")
+    noise.name = f"{mat.name} Subtle Finish"
+    noise.inputs["Scale"].default_value = scale
+    noise.inputs["Detail"].default_value = 2.0
+    noise.inputs["Roughness"].default_value = 0.65
+    links.new(texcoord.outputs["Generated"], noise.inputs["Vector"])
+
+    roughness = nodes.new(type="ShaderNodeMapRange")
+    roughness.name = f"{mat.name} Roughness Range"
+    roughness.inputs["From Min"].default_value = 0.0
+    roughness.inputs["From Max"].default_value = 1.0
+    roughness.inputs["To Min"].default_value = roughness_min
+    roughness.inputs["To Max"].default_value = roughness_max
+    links.new(noise.outputs["Fac"], roughness.inputs["Value"])
+    links.new(roughness.outputs["Result"], bsdf.inputs["Roughness"])
+
+    bump = nodes.new(type="ShaderNodeBump")
+    bump.name = f"{mat.name} Microfinish"
+    bump.inputs["Strength"].default_value = 0.06
+    bump.inputs["Distance"].default_value = bump_distance
+    links.new(noise.outputs["Fac"], bump.inputs["Height"])
+    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+
+
+def add_solar_cell_pattern(mat):
+
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+    bsdf = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if not bsdf:
+        return
+
+    texcoord = nodes.new(type="ShaderNodeTexCoord")
+    cells = nodes.new(type="ShaderNodeTexBrick")
+    cells.name = "Subtle Solar Cell Grid"
+    cells.inputs["Color1"].default_value = (0.028, 0.050, 0.105, 1.0)
+    cells.inputs["Color2"].default_value = (0.022, 0.040, 0.086, 1.0)
+    cells.inputs["Mortar"].default_value = (0.014, 0.025, 0.050, 1.0)
+    cells.inputs["Scale"].default_value = 15.0
+    cells.inputs["Mortar Size"].default_value = 0.018
+    cells.inputs["Mortar Smooth"].default_value = 0.01
+    cells.inputs["Brick Width"].default_value = 0.96
+    cells.inputs["Row Height"].default_value = 0.96
+    links.new(texcoord.outputs["Generated"], cells.inputs["Vector"])
+    links.new(cells.outputs["Color"], bsdf.inputs["Base Color"])
 
 
 
@@ -291,21 +507,38 @@ def create_procedural_target():
 
     root.rotation_mode = "QUATERNION"
 
-    aluminum = make_pbr_material("Mat_Aluminum", (0.60, 0.62, 0.65), 1.0, 0.08)
+    # Slightly higher roughness broadens specular highlights so that the
+    # spacecraft appearance changes smoothly during the tumble instead of
+    # producing near-binary, razor-thin reflections from frame to frame.
+    aluminum = make_pbr_material("Mat_Aluminum", (0.60, 0.62, 0.65), 1.0, 0.25)
+    add_subtle_microfinish(aluminum, 0.23, 0.27, 500.0, 0.00001)
 
-    mli = make_pbr_material("Mat_Gold_MLI", (0.83, 0.50, 0.08), 0.90, 0.12)
+    # MLI is a reflective coated film, so use less metallic response than bulk gold.
+    mli = make_pbr_material("Mat_Gold_MLI", (0.83, 0.50, 0.08), 0.72, 0.32)
+    add_subtle_microfinish(mli, 0.29, 0.35, 300.0, 0.000015)
 
-    solar = make_pbr_material("Mat_Solar_Panel", (0.025, 0.045, 0.09), 0.80, 0.10)
+    solar = make_pbr_material("Mat_Solar_Panel", (0.025, 0.045, 0.09), 0.45, 0.20)
+    add_solar_cell_pattern(solar)
+    add_subtle_microfinish(solar, 0.18, 0.22, 250.0, 0.000003)
 
     d = TARGET_DIMS_M.x
 
-    create_box("CubeSat_Body", (d, d, d), (0.0, 0.0, 0.0), aluminum, root)
+    body = create_box("CubeSat_Body", (d, d, d), (0.0, 0.0, 0.0), aluminum, root)
+    bevel = body.modifiers.new("Manufactured Edge Bevel", "BEVEL")
+    bevel.width = 0.0004
+    bevel.segments = 3
+    bevel.limit_method = "ANGLE"
+    bevel.harden_normals = True
 
     panel_t = 0.001
 
     panel_d = d - 0.010
 
-    panel_z = (d / 2.0) - (panel_t / 2.0)
+    # Keep the panel's inner face just outside the body face. The previous
+    # placement made the panel's outer face coplanar with the body face.
+    surface_clearance = 0.0001
+
+    panel_z = (d / 2.0) + (panel_t / 2.0) + surface_clearance
 
     create_box("SolarPanel_Top", (panel_d, panel_d, panel_t), (0.0, 0.0, panel_z), solar, root)
 
@@ -315,7 +548,7 @@ def create_procedural_target():
 
     strip_d = d - 0.020
 
-    strip_pos = (d / 2.0) - (strip_t / 2.0)
+    strip_pos = (d / 2.0) + (strip_t / 2.0) + surface_clearance
 
     create_box("MLI_X1", (strip_t, strip_d, strip_d), (strip_pos, 0.0, 0.0), mli, root)
 
@@ -379,6 +612,30 @@ def load_blend_target():
 
     return root, mesh_objects
 
+
+
+def render_reference_frame(path):
+    """Render an AgX frame, optionally stopping after one lighting preview."""
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_depth = "16"
+    scene.render.image_settings.color_mode = "RGBA"
+    if PREVIEW_ONLY:
+        path = os.path.join(OUTPUT_DIR, "lighting_preview.png")
+    scene.render.filepath = path
+    bpy.ops.render.render(write_still=True)
+    if PREVIEW_ONLY:
+        print(f"Lighting preview written to: {path}", flush=True)
+        shutil.rmtree(VIDEO_TMP_DIR, ignore_errors=True)
+        try:
+            os.remove(CSV_PATH)
+        except OSError:
+            pass
+        for empty_dir in (IMAGES_DIR, VIDEOS_DIR):
+            try:
+                os.rmdir(empty_dir)
+            except OSError:
+                pass
+        sys.exit(0)
 
 
 def get_target_bounds(mesh_objects):
@@ -542,11 +799,12 @@ def point_cameras_parallel(cam_l, cam_r, target_point):
 
 def get_approach_speed(range_m):
     """Closing speed in m/s as a function of current probe-target range."""
-    if range_m >= APPROACH_SLOWDOWN_RANGE_M:
+    if range_m >= APPROACH_SPEED_SLOWDOWN_RANGE_M:
         return APPROACH_SPEED_FAR_M_S
 
-    span = max(1e-6, APPROACH_SLOWDOWN_RANGE_M - DISTANCES_M[-1])
-    t = (range_m - DISTANCES_M[-1]) / span
+    start_range = DISTANCES_M[0]
+    span = max(1e-6, APPROACH_SPEED_SLOWDOWN_RANGE_M - start_range)
+    t = (range_m - start_range) / span
     t = max(0.0, min(1.0, t))
     return (
         APPROACH_SPEED_NEAR_M_S
@@ -554,13 +812,19 @@ def get_approach_speed(range_m):
     )
 
 
-def set_earth_position(earth_root, target_point, cam_midpoint, camera_rotation):
+def set_earth_position(
+    earth_root,
+    target_point,
+    cam_midpoint,
+    camera_rotation,
+    off_axis_deg=EARTH_OFF_AXIS_DEG,
+):
 
     view_dir = (target_point - cam_midpoint).normalized()
 
     right = camera_rotation @ Vector((1.0, 0.0, 0.0))
 
-    theta = math.radians(EARTH_OFF_AXIS_DEG)
+    theta = math.radians(off_axis_deg)
 
     earth_dir = (math.cos(theta) * view_dir + math.sin(theta) * right).normalized()
 
@@ -607,6 +871,10 @@ def create_world():
     camera_bg.name = "Visible Space Background"
     camera_bg.inputs["Strength"].default_value = 8.0
 
+    reflection_bg = nodes.new(type="ShaderNodeBackground")
+    reflection_bg.name = "Glossy Space Environment"
+    reflection_bg.inputs["Strength"].default_value = 1.0
+
     dark_bg = nodes.new(type="ShaderNodeBackground")
     dark_bg.name = "Non Camera Background"
     dark_bg.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
@@ -632,17 +900,26 @@ def create_world():
     mapping.inputs["Rotation"].default_value[2] = math.radians(starfield_yaw_deg)
 
     light_path = nodes.new(type="ShaderNodeLightPath")
-    mix = nodes.new(type="ShaderNodeMixShader")
+    glossy_mix = nodes.new(type="ShaderNodeMixShader")
+    glossy_mix.name = "Glossy Environment Routing"
+    camera_mix = nodes.new(type="ShaderNodeMixShader")
+    camera_mix.name = "Camera and Glossy World Routing"
 
     links.new(texcoord.outputs["Generated"], mapping.inputs["Vector"])
     links.new(mapping.outputs["Vector"], env.inputs["Vector"])
     links.new(env.outputs["Color"], camera_bg.inputs["Color"])
+    links.new(env.outputs["Color"], reflection_bg.inputs["Color"])
 
-    # HDRI visible only to camera rays; it does not illuminate the CubeSat.
-    links.new(light_path.outputs["Is Camera Ray"], mix.inputs["Fac"])
-    links.new(dark_bg.outputs["Background"], mix.inputs[1])
-    links.new(camera_bg.outputs["Background"], mix.inputs[2])
-    links.new(mix.outputs["Shader"], out.inputs["Surface"])
+    # Keep camera-visible HDRI exposure unchanged. Glossy rays see a separate
+    # lower-strength HDRI, while diffuse and other rays retain the dark world.
+    links.new(light_path.outputs["Is Glossy Ray"], glossy_mix.inputs["Fac"])
+    links.new(dark_bg.outputs["Background"], glossy_mix.inputs[1])
+    links.new(reflection_bg.outputs["Background"], glossy_mix.inputs[2])
+
+    links.new(light_path.outputs["Is Camera Ray"], camera_mix.inputs["Fac"])
+    links.new(glossy_mix.outputs["Shader"], camera_mix.inputs[1])
+    links.new(camera_bg.outputs["Background"], camera_mix.inputs[2])
+    links.new(camera_mix.outputs["Shader"], out.inputs["Surface"])
 
     return starfield_yaw_deg
 
@@ -711,7 +988,8 @@ def create_sun_disc():
 
     obj.visible_diffuse = False
 
-    obj.visible_glossy = False
+    # Let reflective spacecraft materials see the Sun disc as a real source.
+    obj.visible_glossy = True
 
     obj.visible_transmission = False
 
@@ -720,6 +998,38 @@ def create_sun_disc():
     obj.visible_shadow = False
 
     return obj
+
+
+def setup_camera_glare():
+    """Add restrained, highlight-only optical scatter to the final camera image."""
+    tree = bpy.data.node_groups.new("Camera_Optical_Scatter", "CompositorNodeTree")
+    tree.interface.new_socket(
+        name="Image",
+        in_out="OUTPUT",
+        socket_type="NodeSocketColor",
+    )
+
+    layers = tree.nodes.new("CompositorNodeRLayers")
+    layers.scene = scene
+    layers.layer = scene.view_layers[0].name
+
+    glare = tree.nodes.new("CompositorNodeGlare")
+    glare.name = "Bright Source Optical Scatter"
+    glare.label = "Subtle halo on bright solar / Earth highlights"
+    glare.inputs["Type"].default_value = "Fog Glow"
+    glare.inputs["Quality"].default_value = "High"
+    # Use a high threshold so ordinary CubeSat facets do not get a glow.
+    glare.inputs["Threshold"].default_value = 5.0
+    glare.inputs["Smoothness"].default_value = 0.25
+    glare.inputs["Strength"].default_value = 0.08
+    glare.inputs["Size"].default_value = 0.08
+
+    output = tree.nodes.new("NodeGroupOutput")
+    tree.links.new(layers.outputs["Image"], glare.inputs["Image"])
+    tree.links.new(glare.outputs["Image"], output.inputs["Image"])
+
+    scene.compositing_node_group = tree
+    scene.render.use_compositing = True
 
 
 
@@ -752,7 +1062,7 @@ def create_camera(name, lens_mm, fstop):
 
 
 def add_video_label(video_scene, strips, text, x, y, channel, width, height):
-    """Add a readable metadata label to the encoded stereo video."""
+    """Add a readable metadata label to the encoded video."""
     label = strips.new_effect(
         f"LABEL_{channel}_{x}_{y}",
         type="TEXT",
@@ -792,6 +1102,7 @@ def encode_camera_video(
     optical_name,
     environment,
     solar_aspect,
+    scene_mode_name,
     camera_label="LEFT CAMERA",
 ):
     """Encode one rendered camera feed into an MP4 with metadata labels."""
@@ -851,17 +1162,24 @@ def encode_camera_video(
         if hasattr(image, "alpha_mode"):
             image.alpha_mode = "STRAIGHT"
 
-        optical_label = (
-            "TELEPHOTO 1300 mm f/8.0"
-            if optical_name == "tele"
-            else "WIDE 35 mm f/5.6"
-        )
+        optical_labels = {
+            "wide": "WIDE 35 mm f/5.6",
+            "tele550": "NARROW 550 mm f/6.0",
+            "tele1300": "EXPERIMENTAL 1300 mm f/8.0",
+        }
+        if optical_name in optical_labels:
+            optical_label = optical_labels[optical_name]
+        else:
+            lens_mm = OPTICS[optical_name]["lens_mm"]
+            fstop = OPTICS[optical_name]["fstop"]
+            optical_label = f"{optical_name} {lens_mm:.0f} mm f/{fstop:.1f}"
 
         label_text = (
-            f"START RANGE: {start_range_m:.0f} m\\n"
-            f"OPTICS: {optical_label}\\n"
-            f"ENVIRONMENT: {environment.upper()}\\n"
-            f"SOLAR ASPECT: {solar_aspect:.0f} deg\\n"
+            f"START RANGE: {start_range_m:.0f} m\n"
+            f"OPTICS: {optical_label}\n"
+            f"ENVIRONMENT: {environment.upper()}\n"
+            f"SCENE MODE: {scene_mode_name.upper()}\n"
+            f"SOLAR ASPECT: {solar_aspect:.0f} deg\n"
             f"{camera_label}"
         )
 
@@ -896,12 +1214,19 @@ def configure_render():
 
     scene.cycles.samples = RENDER_SAMPLES
 
+    # Lock the Cycles sampling pattern across animation frames to suppress
+    # temporal shimmer from a different random path pattern each frame.
     try:
+        if hasattr(scene.cycles, "use_animated_seed"):
+            scene.cycles.use_animated_seed = False
+        if hasattr(scene.cycles, "seed"):
+            scene.cycles.seed = RANDOM_SEED
+    except Exception as exc:
+        print(f"WARNING: Could not lock Cycles seed: {exc}")
 
+    try:
         scene.cycles.use_denoising = True
-
     except Exception:
-
         pass
 
     try:
@@ -1000,6 +1325,8 @@ print(f"Starfield yaw: {starfield_yaw_deg:.2f} deg")
 sun_obj = create_sun()
 
 sun_disc_obj = create_sun_disc()
+
+setup_camera_glare()
 
 
 
@@ -1191,21 +1518,7 @@ for optical_name, optical in OPTICS.items():
 
 # ============================================================
 
-omega_axis = random_unit_vector()
-
-omega_mag_deg_s = rng.uniform(TUMBLE_RATE_MIN_DEG_S, TUMBLE_RATE_MAX_DEG_S)
-
-omega_mag_rad_s = math.radians(omega_mag_deg_s)
-
-omega_body = omega_axis * omega_mag_rad_s
-
-omega_body_deg_s = tuple(math.degrees(v) for v in omega_body)
-
-initial_axis = random_unit_vector()
-
-initial_angle = rng.uniform(0.0, 2.0 * math.pi)
-
-initial_quaternion = Quaternion(initial_axis, initial_angle)
+omega_axis, omega_mag_rad_s, omega_body_deg_s, initial_quaternion = sample_tumble_state()
 
 print()
 
@@ -1215,9 +1528,9 @@ print("TUMBLING")
 
 print("=" * 60)
 
-print(f"Omega magnitude: {omega_mag_deg_s:.4f} deg/s")
+print("Tumble axis and starting attitude are sampled independently for each video.")
 
-print(f"Omega body: {tuple(omega_body_deg_s)} deg/s")
+print(f"Tumble rate range: {TUMBLE_RATE_MIN_DEG_S:.1f}–{TUMBLE_RATE_MAX_DEG_S:.1f} deg/s")
 
 
 
@@ -1241,9 +1554,13 @@ print(f"Earth-center distance: {EARTH_CENTER_DISTANCE_M:.1f} m")
 
 print(f"Earth angular radius: {earth_angular_radius_deg:.4f} deg")
 
-print(f"Earth center off-axis: {EARTH_OFF_AXIS_DEG:.2f} deg")
+print(f"Scene mode: {SCENE_MODE} - {MODE_CONFIG['name']}")
+print(f"Earth center off-axis: {MODE_CONFIG['earth_off_axis_deg']:.2f} deg")
 
-print(f"Nearest Earth limb angle from optical axis: {EARTH_OFF_AXIS_DEG - earth_angular_radius_deg:.4f} deg")
+print(
+    "Nearest Earth limb angle from optical axis: "
+    f"{MODE_CONFIG['earth_off_axis_deg'] - earth_angular_radius_deg:.4f} deg"
+)
 
 
 
@@ -1269,13 +1586,15 @@ with open(CSV_PATH, "w", newline="") as f:
 
         "range_m",
 
-        "closing_speed_m_s",
+        "approach_speed_m_s",
 
         "optical_system",
 
         "camera_id",
 
         "environment",
+
+        "scene_mode",
 
         "solar_aspect_deg",
 
@@ -1361,8 +1680,8 @@ with open(CSV_PATH, "w", newline="") as f:
             cam_l = cameras[optical_name]["left"]
             cam_r = cameras[optical_name]["right"]
 
-            # Above 500 m, the wide camera is only used for a single
-            # contextual still. The stereo video starts at 500 m.
+            # Keep a context still fallback for any future wide checkpoint
+            # placed beyond the configured wide-video limit.
             if optical_name == "wide" and start_range_m > WIDE_VIDEO_MAX_RANGE_M:
 
                 current_range_m = float(start_range_m)
@@ -1407,7 +1726,8 @@ with open(CSV_PATH, "w", newline="") as f:
                         earth_root,
                         target_point,
                         cam_midpoint,
-                        camera_rotation
+                        camera_rotation,
+                        MODE_CONFIG["earth_off_axis_deg"],
                     )
 
                     for solar_aspect in SOLAR_ASPECTS_DEG:
@@ -1436,6 +1756,7 @@ with open(CSV_PATH, "w", newline="") as f:
 
                         still_name = (
                             f"r{int(start_range_m):04d}_"
+                            f"mode{SCENE_MODE}_{MODE_CONFIG['name']}_"
                             f"wide_{environment}_"
                             f"sun{int(solar_aspect):03d}_context_left.png"
                         )
@@ -1444,8 +1765,7 @@ with open(CSV_PATH, "w", newline="") as f:
                             still_name
                         )
 
-                        scene.render.filepath = still_path
-                        bpy.ops.render.render(write_still=True)
+                        render_reference_frame(still_path)
 
                         relative_matrix = (
                             cam_l.matrix_world.inverted()
@@ -1464,6 +1784,7 @@ with open(CSV_PATH, "w", newline="") as f:
                             optical_name,
                             "left",
                             environment,
+                            MODE_CONFIG["name"],
                             solar_aspect,
                             tumble_time,
                             TARGET_NAME,
@@ -1517,8 +1838,25 @@ with open(CSV_PATH, "w", newline="") as f:
 
                 for solar_aspect in SOLAR_ASPECTS_DEG:
 
+                    # Each output clip starts from an independently sampled
+                    # full 3D attitude and tumble axis. Frames within the clip
+                    # then advance smoothly from this one state.
+                    (
+                        omega_axis,
+                        omega_mag_rad_s,
+                        omega_body_deg_s,
+                        initial_quaternion,
+                    ) = sample_tumble_state()
+
+                    print(
+                        f"Starting {optical_name} clip at {start_range_m:.0f} m "
+                        f"with tumble rate "
+                        f"{math.degrees(omega_mag_rad_s):.2f} deg/s"
+                    )
+
                     video_filename = (
                         f"r{int(start_range_m):04d}_"
+                        f"mode{SCENE_MODE}_{MODE_CONFIG['name']}_"
                         f"{optical_name}_"
                         f"{environment}_"
                         f"sun{int(solar_aspect):03d}.mp4"
@@ -1538,6 +1876,7 @@ with open(CSV_PATH, "w", newline="") as f:
                         prefix=(
                             f"r{int(start_range_m):04d}_"
                             f"{optical_name}_"
+                            f"mode{SCENE_MODE}_{MODE_CONFIG['name']}_"
                             f"{environment}_"
                             f"sun{int(solar_aspect):03d}_"
                         ),
@@ -1573,7 +1912,7 @@ with open(CSV_PATH, "w", newline="") as f:
                                 root_target.matrix_world.translation
                             )
 
-                            closing_speed_m_s = get_approach_speed(
+                            approach_speed_m_s = get_approach_speed(
                                 current_range_m
                             )
 
@@ -1611,7 +1950,8 @@ with open(CSV_PATH, "w", newline="") as f:
                                     earth_root,
                                     target_point,
                                     cam_midpoint,
-                                    camera_rotation
+                                    camera_rotation,
+                                    MODE_CONFIG["earth_off_axis_deg"],
                                 )
 
                             set_sun_direction(
@@ -1644,8 +1984,7 @@ with open(CSV_PATH, "w", newline="") as f:
                                     f"frame_{tumble_sample:04d}.png"
                                 )
 
-                                scene.render.filepath = left_path
-                                bpy.ops.render.render(write_still=True)
+                                render_reference_frame(left_path)
 
                                 relative_matrix = (
                                     cam_l.matrix_world.inverted()
@@ -1660,10 +1999,11 @@ with open(CSV_PATH, "w", newline="") as f:
                                     tumble_sample,
                                     start_range_m,
                                     current_range_m,
-                                    closing_speed_m_s,
+                                    approach_speed_m_s,
                                     optical_name,
                                     "left",
                                     environment,
+                                    MODE_CONFIG["name"],
                                     solar_aspect,
                                     tumble_time,
                                     TARGET_NAME,
@@ -1701,7 +2041,7 @@ with open(CSV_PATH, "w", newline="") as f:
                                     f"[{frame_id:04d}] "
                                     f"start={start_range_m:7.1f} m | "
                                     f"range={current_range_m:7.2f} m | "
-                                    f"v={closing_speed_m_s:4.2f} m/s | "
+                                    f"v={approach_speed_m_s:4.2f} m/s | "
                                     f"{optical_name:4s} | "
                                     f"{environment:10s} | "
                                     f"frame={tumble_sample:02d} | "
@@ -1712,15 +2052,15 @@ with open(CSV_PATH, "w", newline="") as f:
 
                                 frame_id += 1
 
-                            # Advance the probe for the next time step.
+                            # Move the probe toward the target for the next time step.
                             current_range_m = max(
                                 0.5,
                                 current_range_m
-                                - closing_speed_m_s * TUMBLE_DT_S
+                                - approach_speed_m_s * TUMBLE_DT_S
                             )
 
                         print()
-                        print(f"Encoding stereo video: {video_filename}")
+                        print(f"Encoding video: {video_filename}")
 
                         encode_camera_video(
                             left_dir,
@@ -1731,6 +2071,7 @@ with open(CSV_PATH, "w", newline="") as f:
                             optical_name,
                             environment,
                             solar_aspect,
+                            MODE_CONFIG["name"],
                             camera_label="LEFT CAMERA",
                         )
 
@@ -1744,7 +2085,7 @@ with open(CSV_PATH, "w", newline="") as f:
                                 temp_root,
                                 ignore_errors=True
                             )
-                        else:
+                        elif not PREVIEW_ONLY:
                             print(
                                 f"WARNING: Temporary frames kept at "
                                 f"{temp_root}"
@@ -1775,7 +2116,8 @@ print(f"Optics: {list(OPTICS.keys())} | enabled cameras: {ENABLED_CAMERA_SIDES}"
 
 print("Environments: ['earth'] (deep_space disabled for this run)")
 
-print(f"Solar aspects: {SOLAR_ASPECTS_DEG}")
+print(f"Scene mode: {SCENE_MODE} - {MODE_CONFIG['name']}: {MODE_CONFIG['description']}")
+print(f"Solar aspect: {SOLAR_ASPECTS_DEG}")
 
 print(f"Native sensor: {IMAGE_WIDTH_PX} x {IMAGE_HEIGHT_PX}")
 
@@ -1788,10 +2130,11 @@ print(f"Video duration: {VIDEO_DURATION_S:.1f} s")
 print(f"Video FPS: {VIDEO_FPS}")
 
 print(f"Video frames per clip: {VIDEO_FRAME_COUNT}")
+print(f"Sensor response simulation: disabled pending camera calibration | configured full well: {SENSOR_FULL_WELL_E:.0f} e- | read noise: {SENSOR_READ_NOISE_E_RMS:.1f} e- RMS")
 
-print(f"Approach speed: {APPROACH_SPEED_FAR_M_S:.1f} m/s above {APPROACH_SLOWDOWN_RANGE_M:.1f} m")
+print(f"Approach speed: {APPROACH_SPEED_FAR_M_S:.1f} m/s at and above {APPROACH_SPEED_SLOWDOWN_RANGE_M:.1f} m")
 
-print(f"Near approach speed: {APPROACH_SPEED_NEAR_M_S:.1f} m/s at {DISTANCES_M[-1]:.1f} m")
+print(f"Near approach speed: {APPROACH_SPEED_NEAR_M_S:.1f} m/s at {DISTANCES_M[0]:.1f} m")
 
 print(f"Samples: {RENDER_SAMPLES}")
 
