@@ -39,3 +39,6 @@ dataset_generator/packages/
 # Private report files contain personal information
 /output/docx/
 /output/pdf/Endsem_Project_Report*.pdf
+
+# Temporary report extractions, rendered pages, and review artifacts
+/tmp/
