@@ -36,3 +36,6 @@ dataset_generator/packages/
 *.blend2
 *.log
 .DS_Store
+# Private report files contain personal information
+/output/docx/
+/output/pdf/Endsem_Project_Report*.pdf
